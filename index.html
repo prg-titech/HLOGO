@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HLOGO</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #1a1a1a;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    font-family: system-ui, sans-serif;
+  }
+  #stage {
+    position: relative;
+    width: 800px;
+    height: 800px;
+    background: #fff;
+    box-shadow: 0 4px 40px rgba(0, 0, 0, 0.6);
+  }
+  /* two canvas layers: the bottom one draws lines (never repainted), the
+     transparent top one is reserved for turtles. CSS size is fixed: the
+     bitmap may be denser (devicePixelRatio), but the layout stays 800px */
+  #lines, #turtle { width: 800px; height: 800px; }
+  #turtle { position: absolute; left: 0; top: 0; }
+  #status { color: #888; font-size: 13px; }
+  #status.on { color: #6c6; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="lines" width="800" height="800"></canvas>
+  <canvas id="turtle" width="800" height="800"></canvas>
+</div>
+<div id="status">connecting…</div>
+<script>
+const status = document.getElementById('status');
+const linesCanvas = document.getElementById('lines');
+const turtleCanvas = document.getElementById('turtle');
+const lctx = linesCanvas.getContext('2d');
+const tctx = turtleCanvas.getContext('2d');
+
+// HiDPI: the bitmap is devicePixelRatio times denser than the CSS size,
+// so strokes stay crisp on scaled displays. Everything below keeps working
+// in logical units (1 unit = 1 CSS px); the contexts carry the scaling.
+const SIZE = 800;
+const dpr = window.devicePixelRatio || 1;
+for (const c of [linesCanvas, turtleCanvas]) {
+  c.width = SIZE * dpr;
+  c.height = SIZE * dpr;
+}
+const W = SIZE, H = SIZE;
+
+// The Haskell side emits mathematical coordinates (origin at center, y up);
+// the line layer flips them to canvas coordinates here.
+lctx.translate((W / 2) * dpr, (H / 2) * dpr);
+lctx.scale(dpr, -dpr);
+lctx.lineWidth = 2;
+lctx.lineCap = 'round';
+// the turtle layer works in logical coordinates too, scaled uniformly
+tctx.scale(dpr, dpr);
+
+const TURTLE_SIZE = 13;
+
+// Protocol v2: the line layer keeps a display list (UNDO pops and repaints);
+// the turtle layer keeps a Map of world id -> pose (several on screen when
+// worlds run in parallel);
+// TICK = parallel frame boundary — nothing to do: same-frame primitives
+// already arrive back to back and composite on one screen.
+// Note: no preset cursor. A turtle appears only after a TURTLE message and
+// disappears after GONE — otherwise a phantom turtle that the Haskell side
+// never acknowledged would pop up out of nowhere.
+const drawnLines = [];
+const turtles = new Map();
+
+function strokeSeg(seg) {
+  lctx.strokeStyle = seg[4];
+  lctx.beginPath();
+  lctx.moveTo(seg[0], seg[1]);
+  lctx.lineTo(seg[2], seg[3]);
+  lctx.stroke();
+}
+
+function redrawLines() {
+  lctx.clearRect(-W / 2, -H / 2, W, H);
+  for (const seg of drawnLines) strokeSeg(seg);
+}
+
+// The turtle layer transforms raw screen coordinates by hand: screen x =
+// center + x, screen y = center - y.
+// heading is "degrees clockwise from north", which matches canvas's
+// clockwise rotate naturally.
+function drawTurtleAt(x, y, h) {
+  tctx.save();
+  tctx.translate(W / 2 + x, H / 2 - y);
+  tctx.rotate((h * Math.PI) / 180);
+  tctx.beginPath();
+  tctx.moveTo(0, -TURTLE_SIZE);                    // nose pointing north
+  tctx.lineTo(TURTLE_SIZE * 0.7, TURTLE_SIZE * 0.8);
+  tctx.lineTo(-TURTLE_SIZE * 0.7, TURTLE_SIZE * 0.8);
+  tctx.closePath();
+  tctx.fillStyle = '#28a428';
+  tctx.fill();
+  tctx.lineWidth = 1.5;
+  tctx.strokeStyle = '#145214';
+  tctx.stroke();
+  tctx.restore();
+}
+
+function redrawTurtles() {
+  tctx.clearRect(0, 0, W, H);
+  for (const t of turtles.values()) drawTurtleAt(t.x, t.y, t.h);
+}
+
+function draw(msg) {
+  const p = msg.split(' ');
+  if (p[0] === 'CLEAR') {
+    drawnLines.length = 0;
+    redrawLines();
+    turtles.clear();
+    redrawTurtles();
+  } else if (p[0] === 'LINE') {
+    const seg = [+p[1], +p[2], +p[3], +p[4], p[5]];
+    drawnLines.push(seg);
+    strokeSeg(seg);
+  } else if (p[0] === 'UNDO') {
+    drawnLines.splice(-(+p[1]));
+    redrawLines();
+  } else if (p[0] === 'TURTLE') {
+    turtles.set(+p[1], { x: +p[2], y: +p[3], h: +p[4] });
+    redrawTurtles();
+  } else if (p[0] === 'GONE') {
+    turtles.delete(+p[1]);
+    redrawTurtles();
+  }
+}
+
+let attempts = 0;
+let lastConnectedAt = null;
+let ws = null;
+let retryTimer = null;
+// reconnect cadence while the server stays unreachable: each failed round
+// trip doubles the wait (cap 10s). A dead port needs no 1Hz polling — and
+// hammering one makes Firefox postpone later connects (observed: attempts
+// stuck in CONNECTING for seconds without a SYN ever reaching the
+// already-restarted server). Returning to the tab forces an immediate
+// attempt via visibilitychange, so a long backoff never hurts there.
+let retryDelay = 1;
+
+function fmt(d) { return d.toLocaleTimeString('en-US', { hour12: false }); }
+
+function setStatus(text, ok) {
+  status.textContent = text;
+  status.className = ok ? 'on' : '';
+}
+
+// schedule at most one reconnect timer per connection attempt: onerror,
+// onclose and the watchdog may all fire for the same socket
+function scheduleRetry() {
+  if (retryTimer) return;
+  const wait = retryDelay;
+  retryDelay = Math.min(retryDelay * 2, 10);
+  setStatus(`disconnected, retrying in ${wait}s…`, false);
+  retryTimer = setTimeout(() => { retryTimer = null; connect(); }, wait * 1000);
+}
+
+function connect() {
+  // don't open a second connection while one is alive (or handshaking) —
+  // this lets the visibilitychange "reconnect now" call be trigger-happy
+  if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) return;
+  attempts++;
+  const detail = lastConnectedAt ? `, last connected ${fmt(lastConnectedAt)}` : '';
+  setStatus(`connecting… (attempt ${attempts}${detail})`, false);
+
+  // construction itself can throw (e.g. SecurityError); a throw here must
+  // not kill the retry chain
+  let sock;
+  try {
+    sock = new WebSocket('ws://127.0.0.1:9160');
+  } catch (e) {
+    scheduleRetry();
+    return;
+  }
+  ws = sock;
+  // handshake watchdog: a connection stuck "in progress" (hijacked proxy,
+  // swallowed SYN) must not sit on "connecting…" forever — kill it and let
+  // the retry loop take over. Firefox also parks *refused* loopback
+  // connections in CONNECTING instead of failing them fast, so this timer
+  // is what bounds the reconnect latency after the server returns; keep it
+  // short — a loopback handshake completes in milliseconds.
+  const watchdog = setTimeout(() => {
+    if (sock.readyState !== WebSocket.CONNECTING) return;
+    sock.close();
+    scheduleRetry();
+    // if even the kill gets stuck (socket parked in CLOSING), abandon it —
+    // otherwise the guard in connect() would reject every future attempt
+    setTimeout(() => {
+      if (sock.readyState === WebSocket.CLOSED) return;
+      sock.onopen = sock.onclose = sock.onerror = sock.onmessage = null;
+      if (ws === sock) ws = null;
+      scheduleRetry();
+    }, 2000);
+  }, 2000);
+
+  sock.onopen = () => {
+    clearTimeout(watchdog);
+    attempts = 0;
+    retryDelay = 1;
+    lastConnectedAt = new Date();
+    setStatus(`connected (${fmt(lastConnectedAt)})`, true);
+  };
+  sock.onmessage = (e) => draw(e.data);
+  sock.onclose = () => {
+    clearTimeout(watchdog);
+    scheduleRetry();
+  };
+  // never close() synchronously inside the error event: re-entering close
+  // during error dispatch makes some implementations (Node/undici) recurse
+  // until the stack overflows and the whole page dies.
+  // Browsers guarantee a close right after error, so reconnecting is left
+  // to onclose above; a few implementations fire error without close, so
+  // schedule one retry here as a fallback.
+  sock.onerror = () => scheduleRetry();
+}
+connect();
+
+// timers in background tabs get throttled by the browser (as bad as one run
+// per minute), so reconnect the instant we return to the foreground instead
+// of waiting for that 1s timer
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) connect();
+});
+</script>
+</body>
+</html>

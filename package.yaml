@@ -1,0 +1,47 @@
+name: hlogo
+version: 0.1.0.0
+
+ghc-options: -Wall
+
+dependencies:
+- base >= 4 && < 5
+
+library:
+  source-dirs: src
+  exposed-modules:
+  - HLOGO.Syntax
+  - HLOGO.DSL
+  - HLOGO.Effect
+  - HLOGO.Effect.Exception
+  - HLOGO.Effect.Exchange
+  - HLOGO.Effect.Nondet
+  - HLOGO.Effect.Random
+  - HLOGO.Effect.State
+  - HLOGO.Compile
+  - HLOGO.Render.Web
+  - HLOGO.Examples
+  - HLOGO.Examples.Automata
+  - HLOGO.Examples.Frost
+  - HLOGO.Examples.Replay
+  - HLOGO.Examples.Test
+  - HLOGO.Examples.Trails
+  - HLOGO.Examples.Tree
+  - HLOGO.Examples.Weave
+  - HLOGO.ListT
+  dependencies:
+  - async
+  - containers
+  - free
+  - mtl
+  - network
+  - random
+  - stm
+  - text
+  - websockets
+
+executables:
+  hlogo:
+    main: Main.hs
+    source-dirs: app
+    dependencies:
+    - hlogo

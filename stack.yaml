@@ -1,0 +1,5 @@
+resolver: lts-23.28
+
+# ghcup already provides GHC 9.8.4 (the compiler of lts-23); reuse it instead of downloading again
+system-ghc: true
+install-ghc: false
